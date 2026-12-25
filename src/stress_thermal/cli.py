@@ -28,12 +28,14 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, Ti
 from rich.table import Table
 
 from .report import aggregate, cpu_temp_columns, cpu_temp_name, full_table, key_metrics, markdown_table
-from .runner import PhaseResult, PhaseRunner, RecordingError, Sampler
+from .runner import OverheatError, PhaseResult, PhaseRunner, RecordingError, Sampler, TempGuard, describe_temp_stop
 from .sensors import SensorSet
 
 REPO = Path(__file__).resolve().parents[2]
 console = Console()
 log = logging.getLogger("stress_thermal")
+
+EXIT_TEMP_STOP = 3  # 指定した温度に達して止めたときの終了コード (NG や中断の 1、引数の誤りの 2 と区別する)
 
 # カーネルログから拾うハードウェアエラーのパターン (MCE / WHEA 相当)
 HW_ERROR_PATTERN = r"mce:|machine check|hardware error|\[Hardware Error\]|EDAC|corrected error"
@@ -49,6 +51,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--only", help="実行するフェーズ名をカンマ区切りで指定 (既定: 全部)")
     p.add_argument("--scale", type=float, default=1.0, help="全フェーズの時間に掛ける倍率 (動作確認用に 0.02 など)")
     p.add_argument("--interval", type=float, help="サンプリング間隔 [秒] (設定ファイルより優先)")
+    p.add_argument("--cpu-stop-temp", type=float, metavar="℃", help="CPU がこの温度に達したら負荷を止める (設定ファイルより優先。既定: 止めない)")
+    p.add_argument("--gpu-stop-temp", type=float, metavar="℃", help="どれかの GPU がこの温度に達したら負荷を止める (設定ファイルより優先。既定: 止めない)")
     p.add_argument("--log", type=Path, help="ログファイル (既定: <出力ディレクトリ>/run.log)")
     p.add_argument("--summarize", type=Path, metavar="RUN_DIR", help="計測せず、既存の出力ディレクトリの集計だけやり直す")
     return p.parse_args(argv)
@@ -146,6 +150,24 @@ def save_results(run_dir: Path, results: list[PhaseResult]) -> None:
          "commands": [vars(c) for c in r.commands]} for r in results])
 
 
+def prepare_guard(cfg: dict[str, Any], sensors: SensorSet) -> TempGuard | None:
+    """止める温度の設定を確認する。指定があるのに温度を読めなければ、負荷を始める前に終わる。"""
+    try:
+        guard = TempGuard.from_config(cfg)
+    except ValueError as e:
+        sys.exit(str(e))
+    if guard is None:
+        return None
+    for attempt in range(3):  # nvidia-smi は初回だけ時間切れになることがある
+        if attempt:
+            time.sleep(1)
+        row = sensors.sample()
+        if not (missing := guard.missing(row)):
+            guard.expect(row)
+            return guard
+    sys.exit(f"止める温度が指定されていますが、{' と '.join(missing)} の温度を読めません。負荷は始めていません")
+
+
 def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
     """samples.csv を集計し、rich の表を表示して summary.md / summary.json に書く。"""
     limit = float(cfg.get("cpu_temp_limit", 85))
@@ -157,6 +179,9 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
         if not r["ok"]:
             verdict[r["phase"]] = "NG"
         verdict.setdefault(r["phase"], "OK")
+    temp_stop = (extra or {}).get("temp_stop")
+    if temp_stop and verdict.get(temp_stop["phase"]) != "NG":
+        verdict[temp_stop["phase"]] = "STOP"  # 途中で止めたフェーズ。最後まで試せていないので OK にしない
 
     # 主要指標の表 (指標 × フェーズ。フェーズの方が少ないので列にする)
     metrics = {name: key_metrics(g) for name, g in groups.items()}
@@ -168,7 +193,7 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
     for n in names:
         table.add_column(n, justify="right")
     verdict_row = [verdict.get(n, "-") for n in names]
-    table.add_row("結果", *[{"OK": "[green]OK[/]", "NG": "[bold red]NG[/]"}.get(v, v) for v in verdict_row])
+    table.add_row("結果", *[{"OK": "[green]OK[/]", "NG": "[bold red]NG[/]", "STOP": "[bold red]STOP[/]"}.get(v, v) for v in verdict_row])
     md_rows = [["結果", *verdict_row]]
     for c in cols:
         row = [c] + [metrics[n].get(c, "-") or "-" for n in names]
@@ -181,6 +206,8 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
     core_rows = []
     if per_core:
         ok_by_sub = {f"{r['phase']}/{r['sub']}": ("OK" if r["ok"] else "NG") for r in results if r["sub"]}
+        if temp_stop and temp_stop["sub"]:
+            ok_by_sub[f"{temp_stop['phase']}/{temp_stop['sub']}"] = "STOP"
         ct = Table(title="コアごとの単スレッド負荷")
         for h in ("コア", "結果", "クロック最高", f"{temp} 最高", "CPU 電力最大"):
             ct.add_column(h, justify="right")
@@ -195,6 +222,7 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
     md = [
         "# ストレステスト結果",
         "",
+        *([f"**温度で停止 (STOP)**: {describe_temp_stop(temp_stop)}", ""] if temp_stop else []),
         markdown_table(["指標"] + names, md_rows),
         "",
     ]
@@ -264,6 +292,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg: dict[str, Any] = yaml.safe_load(config.read_text())
     if args.interval is not None:
         cfg["interval"] = args.interval
+    if args.cpu_stop_temp is not None:
+        cfg["cpu_stop_temp"] = args.cpu_stop_temp
+    if args.gpu_stop_temp is not None:
+        cfg["gpu_stop_temp"] = args.gpu_stop_temp
 
     if args.summarize:
         extra_path = args.summarize / "extra.json"
@@ -278,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
         if not names or (unknown := names - set(known)):
             sys.exit(f"--only に無いフェーズ名です: {', '.join(sorted(unknown)) if names else '(空)'} (あるもの: {', '.join(known)})")
         cfg["phases"] = [p for p in cfg["phases"] if p["name"] in names]
+    sensors = SensorSet()
+    guard = prepare_guard(cfg, sensors)
     run_dir = args.out or REPO / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(args.log or run_dir / "run.log")
@@ -287,7 +321,6 @@ def main(argv: list[str] | None = None) -> int:
     for tool in ("stress-ng", "nvidia-smi", "sensors"):
         if shutil.which(tool) is None:
             log.warning("%s が見つかりません", tool)
-    sensors = SensorSet()
     if not sensors.rapl.available:
         log.warning("CPU パッケージ電力 (RAPL) を読めません。読むには: sudo chmod a+r /sys/class/powercap/intel-rapl:*/energy_uj (再起動で戻る)")
     if not any(ch.key.startswith("nct") for ch in sensors.hwmon):
@@ -296,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
 
     t_start = time.time()
     extra: dict[str, Any] = {"nvme_before": nvme_thermal_counters(), "hw_errors_boot_before_run": len(hw_errors_since(None))}
-    sampler = Sampler(sensors, run_dir / "samples.csv", float(cfg.get("interval", 1.0)))
+    sampler = Sampler(sensors, run_dir / "samples.csv", float(cfg.get("interval", 1.0)), guard)
     sampler.start()
 
     progress = Progress(
@@ -309,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
     total = sum(d for _, _, d, _ in plan)
     log.info("出力先: %s (tail -f %s で経過を追える)", run_dir, run_dir / "run.log")
     log.info("予定: %d項目, 合計 %.1f分", len(plan), total / 60)
+    if guard:
+        log.info("止める温度: %s (%g秒続いたとき)", ", ".join(f"{k} {v:g}℃" for k, v in guard.limits.items()), guard.hold)
     for name, sub, dur, cmds in plan:
         log.info("  %-14s %-6s %5d秒  %s", name, sub, dur, " ; ".join(cmds) or "(アイドル)")
 
@@ -343,6 +378,9 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             aborted = True
             log.warning("中断されました。負荷コマンドを停止します")
+        except OverheatError:
+            aborted = True
+            log.error("指定した温度に達したため、負荷コマンドを停止します")
         except (RecordingError, OSError) as e:  # OSError: フェーズごとの結果や負荷のログを書けないとき
             aborted = True
             log.error("記録を続けられないため、負荷コマンドを停止して終わります: %s", e)
@@ -358,6 +396,11 @@ def main(argv: list[str] | None = None) -> int:
         aborted = True
         log.error("センサーの記録が途中で止まりました: %s", sampler.error)
 
+    temp_stop = guard.tripped if guard else None
+    if temp_stop:  # 最後のフェーズの終わり際に達した場合も、成功にしない
+        aborted = True
+        log.error("温度で停止: %s", describe_temp_stop(temp_stop))
+        extra["temp_stop"] = temp_stop
     extra.update(
         aborted=aborted,
         start=datetime.fromtimestamp(t_start).isoformat(timespec="seconds"),
@@ -373,7 +416,9 @@ def main(argv: list[str] | None = None) -> int:
         summarize(run_dir, cfg, extra)
     except OSError as e:
         log.error("結果を書けませんでした: %s。空きを作ってから --summarize %s で集計し直せます", e, run_dir)
-        return 1
+        return EXIT_TEMP_STOP if temp_stop else 1
+    if temp_stop:
+        return EXIT_TEMP_STOP
     ok = all(r.ok for r in runner.results) and not extra["hw_errors"] and not aborted
     return 0 if ok else 1
 

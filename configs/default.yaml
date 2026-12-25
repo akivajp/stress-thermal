@@ -6,6 +6,10 @@
 interval: 1.0                       # センサーのサンプリング間隔 [秒]
 grace: 60                           # コマンドが duration を超えて動いているときの猶予 [秒]
 cpu_temp_limit: 85                  # BIOS で設定した CPU の温度上限 (AMD は Tctl、Intel は Package) [℃]。上限付近にいた割合の集計に使う
+# 指定した温度に達したら負荷を止める (既定は止めない)。CPU は BIOS の温度上限で自ら抑えて動き続けるので、それより高い値にする
+# cpu_stop_temp: 95                 # CPU (AMD は Tctl、Intel は Package) [℃]
+# gpu_stop_temp: 90                 # 全 GPU の中で最も高い温度 [℃]
+# stop_temp_seconds: 5              # 上の温度以上がこの秒数続いたら止める (一瞬の値の跳ねでは止めない)
 scratch_dir: ~/.cache/stress-thermal  # SSD 負荷用のファイル置き場 (初回に 32GiB 書き込む)
 
 notes: |

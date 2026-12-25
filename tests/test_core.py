@@ -16,7 +16,7 @@ import pytest
 
 from stress_thermal.cli import status_line
 from stress_thermal.report import aggregate, key_metrics
-from stress_thermal.runner import FAIL_PATTERN, Sampler
+from stress_thermal.runner import FAIL_PATTERN, OverheatError, RecordingError, Sampler, TempGuard
 from stress_thermal.sensors import RaplReader, decode_gpu_reasons, discover_hwmon, parse_nvidia_smi, physical_cores, read_hwmon
 
 
@@ -391,6 +391,140 @@ def test_sampler_adds_columns_that_appear_later(tmp_path: Path) -> None:
     rows = run_sampler(tmp_path / "s.csv", {"a": 1.0}, {"a": 2.0, "gpu0/temp": 50.0}, {"a": 3.0})
     assert [r["a"] for r in rows[:3]] == ["1.0", "2.0", "3.0"]
     assert [r["gpu0/temp"] for r in rows[:3]] == ["", "50.0", ""]
+
+
+# ---- 指定した温度で止める ----
+
+
+class Clock:
+    """テストから進める時計。"""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 100.0
+        monkeypatch.setattr("stress_thermal.runner.time.monotonic", lambda: self.now)
+
+    def feed(self, guard: TempGuard, *temps: float | None, col: str = "k10temp/Tctl") -> None:
+        """1秒おきに温度を渡す。"""
+        for t in temps:
+            guard.update({"phase": "load", "sub": "", col: t})
+            self.now += 1
+
+
+def make_guard(row: dict[str, Any], **cfg: Any) -> TempGuard:
+    """設定から作り、開始前の確認まで済ませる。"""
+    guard = TempGuard.from_config(cfg)
+    assert guard is not None and guard.missing(row) == []
+    guard.expect(row)
+    return guard
+
+
+def test_temperature_limit_is_off_by_default() -> None:
+    """指定が無ければ見張らない (集計用の cpu_temp_limit では止めない)。"""
+    assert TempGuard.from_config({"cpu_temp_limit": 85, "cpu_stop_temp": None}) is None
+
+
+def test_temperature_spike_does_not_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一瞬の跳ねでは止めず、続いたときだけ止める。読めなかった回は、下回ったとはみなさない。"""
+    clock = Clock(monkeypatch)
+    guard = make_guard({"k10temp/Tctl": 50.0}, cpu_stop_temp=95, stop_temp_seconds=3)
+    clock.feed(guard, 99, 99, 99, 94, 99, None, 99)
+    guard.check()
+    clock.feed(guard, 95)
+    with pytest.raises(OverheatError, match="k10temp/Tctl が 95℃"):
+        guard.check()
+
+
+def test_temperature_limit_watches_the_right_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GPU は最も高い1枚で判断し、GPU のメモリやほかのセンサーでは止めない。"""
+    clock = Clock(monkeypatch)
+    row: dict[str, Any] = {"coretemp/Package id 0": 60.0, "gpu0/temp": 60.0, "gpu1/temp": 60.0}
+    guard = make_guard(row, cpu_stop_temp=90, gpu_stop_temp=80, stop_temp_seconds=0)
+    guard.update({**row, "gpu0/mem_temp": 99.0, "nvme:nvme0/Composite": 99.0, "coretemp/Core 0": 99.0})
+    guard.check()
+    clock.feed(guard, 80, col="gpu1/temp")
+    with pytest.raises(OverheatError, match="gpu1/temp"):
+        guard.check()
+
+
+def test_losing_a_watched_sensor_stops_the_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """途中から読めなくなったら止める。2枚の GPU の片方だけが消えた場合も気付く。"""
+    clock = Clock(monkeypatch)
+    guard = make_guard({"gpu0/temp": 60.0, "gpu1/temp": 60.0}, gpu_stop_temp=90)
+    clock.feed(guard, *[60.0] * 30, col="gpu0/temp")
+    guard.check()  # 30秒までは待つ (nvidia-smi の一時的な時間切れ)
+    clock.feed(guard, 60.0, 60.0, col="gpu0/temp")
+    with pytest.raises(RecordingError, match="gpu1/temp"):
+        guard.check()
+
+
+@pytest.fixture
+def hot_gpu(fake_commands: Path) -> Path:
+    """温度をファイルで決められる偽の GPU。"""
+    temp = fake_commands / "temp"
+    temp.write_text("50")
+    (fake_commands / "nvidia-smi").write_text(
+        f'#!/bin/sh\ncase "$*" in *temperature.gpu*) echo "0, $(cat {temp}), N/A, 100, 1000, 50, 100, 0x0" ;; esac\n')
+    return temp
+
+
+def run_cli(cfg: Path, out: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """CLI を最後まで動かす。"""
+    return subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(out), *args],
+                          capture_output=True, text=True, timeout=40)
+
+
+def test_load_is_stopped_at_the_temperature_limit(tmp_path: Path, hot_gpu: Path) -> None:
+    """達したら負荷を止め、終了コードと結果から分かる。集計し直しても残る。"""
+    pid_file = tmp_path / "pid"
+    cfg = write_config(tmp_path / "c.yaml", [
+        {"name": "first", "duration": 1, "commands": ["true"]},
+        {"name": "load", "duration": 60, "commands": [f"echo $$ > {pid_file}; echo 91 > {hot_gpu}; exec sleep 60"]},
+        {"name": "never", "duration": 60},
+    ], stop_temp_seconds=0.3)
+    out = tmp_path / "out"
+    t0 = time.monotonic()
+    assert run_cli(cfg, out, "--gpu-stop-temp", "90").returncode == 3
+    assert time.monotonic() - t0 < 30
+    assert not alive(int(pid_file.read_text()))
+    assert "gpu_stop_temp: 90" in (out / "config.yaml").read_text()
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(out)], capture_output=True, check=True)
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["verdict"] == {"first": "OK", "load": "STOP"}
+    assert (summary["temp_stop"]["sensor"], summary["temp_stop"]["temp"]) == ("gpu0/temp", 91)
+    assert "温度で停止" in (out / "summary.md").read_text()
+
+
+def test_temperature_is_watched_while_waiting_for_slow_commands(tmp_path: Path, hot_gpu: Path) -> None:
+    """フェーズの時間を過ぎても終わらない負荷を待つ間 (grace) も見張る。"""
+    cfg = write_config(tmp_path / "c.yaml", [
+        {"name": "load", "duration": 1, "commands": [f"sleep 2; echo 91 > {hot_gpu}; exec sleep 60"]},
+    ], grace=60, gpu_stop_temp=90, stop_temp_seconds=0.3)
+    t0 = time.monotonic()
+    assert run_cli(cfg, tmp_path / "out").returncode == 3
+    assert time.monotonic() - t0 < 30
+
+
+def test_hot_gpu_does_not_stop_without_the_setting(tmp_path: Path, hot_gpu: Path) -> None:
+    """指定しなければ、熱くても今までどおり最後まで動く。"""
+    hot_gpu.write_text("99")
+    cfg = write_config(tmp_path / "c.yaml", [{"name": "load", "duration": 1, "commands": ["true"]}])
+    assert run_cli(cfg, tmp_path / "out").returncode == 0
+    assert "temp_stop" not in json.loads((tmp_path / "out" / "extra.json").read_text())
+
+
+@pytest.mark.parametrize(("setting", "message"), [
+    ({"gpu_stop_temp": 90}, "GPU の温度を読めません"),
+    ({"gpu_stop_temp": "90C"}, "数値で指定"),
+    ({"cpu_stop_temp": 200}, "150 より小さい"),
+    ({"cpu_stop_temp": 90, "stop_temp_seconds": -1}, "0 以上"),
+])
+def test_bad_temperature_limit_fails_before_the_load(tmp_path: Path, fake_commands: Path, setting: dict[str, Any], message: str) -> None:
+    """温度を読めない・値がおかしい場合は、負荷を始める前に止まる。"""
+    started = tmp_path / "started"
+    cfg = write_config(tmp_path / "c.yaml", [{"name": "load", "duration": 1, "commands": [f"touch {started}"]}], **setting)
+    res = run_cli(cfg, tmp_path / "out")
+    assert res.returncode == 1 and message in res.stderr
+    assert not started.exists() and not (tmp_path / "out").exists()
 
 
 # ---- scripts/gpu_power_sweep.sh ----

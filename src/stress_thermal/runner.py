@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import math
 import os
 import re
 import signal
@@ -15,7 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from .sensors import SensorSet, physical_cores
+from .report import cpu_temp_columns
+from .sensors import TEMP_VALID_RANGE, SensorSet, physical_cores
 
 log = logging.getLogger("stress_thermal")
 
@@ -60,17 +62,116 @@ class RecordingError(RuntimeError):
     """センサーの記録を続けられなくなった (ディスクが一杯など)。"""
 
 
+class OverheatError(RuntimeError):
+    """指定した温度に達したため、負荷を止める。"""
+
+
+class TempGuard:
+    """指定した温度に達したか、温度を読めなくなったかを見張る。
+
+    一瞬の値の跳ねでは止めず、上限以上が hold 秒続いたら止める (最低でも2回続けて読んだ値で決める。hold=0 なら1回)。
+    CPU は集計と同じ列 (AMD は Tctl、Intel は Package)、GPU は全 GPU の中で最も高い温度を使う。
+    """
+
+    def __init__(self, limits: dict[str, float], hold: float = 5.0, lost_after: float = 30.0) -> None:
+        self.limits = limits  # "CPU" / "GPU" -> 止める温度 [℃]
+        self.hold = hold
+        self.lost_after = lost_after  # 読めない状態がこの秒数続いたら、保護できないとみなす
+        self.tripped: dict[str, Any] | None = None  # 達したときの記録 (extra.json にそのまま入れる)
+        self._over_since: dict[str, float] = {}
+        self._last_ok: dict[str, float] = {}  # 列名 -> 最後に読めた時刻。開始前に読めた列だけを見張る
+
+    @classmethod
+    def from_config(cls, cfg: dict[str, Any]) -> TempGuard | None:
+        """設定から作る。どちらの温度も指定が無ければ None。おかしな値は ValueError にする。"""
+        def number(key: str, default: float | None = None) -> float | None:
+            v = cfg.get(key)
+            if v is None:
+                return default
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"{key} は数値で指定してください: {v!r}")
+            return float(v)
+
+        limits: dict[str, float] = {}
+        for name, key in (("CPU", "cpu_stop_temp"), ("GPU", "gpu_stop_temp")):
+            if (v := number(key)) is not None:
+                if not 0 < v < TEMP_VALID_RANGE[1]:  # 範囲外の温度は読み取りの時点で捨てるので、指定しても止まらない
+                    raise ValueError(f"{key} は 0 より大きく {TEMP_VALID_RANGE[1]:.0f} より小さい値にしてください: {v:g}")
+                limits[name] = v
+        hold = number("stop_temp_seconds", 5.0)
+        assert hold is not None
+        if hold < 0:
+            raise ValueError(f"stop_temp_seconds は 0 以上にしてください: {hold:g}")
+        # サンプリング間隔が長いときは、1〜2回読めなかっただけで止めない
+        return cls(limits, hold, max(30.0, 3 * float(cfg.get("interval", 1.0)))) if limits else None
+
+    @staticmethod
+    def _columns(name: str, row: dict[str, Any]) -> list[str]:
+        """見張る温度の列のうち、値を読めているもの。"""
+        cols = cpu_temp_columns(row) if name == "CPU" else [c for c in row if re.fullmatch(r"gpu\d+/temp", c)]
+        return [c for c in cols if row[c] is not None]
+
+    def missing(self, row: dict[str, Any]) -> list[str]:
+        """温度を指定したのに読めないもの ("CPU" / "GPU")。"""
+        return [name for name in self.limits if not self._columns(name, row)]
+
+    def expect(self, row: dict[str, Any]) -> None:
+        """開始前に読めた列を、以後ずっと読めるべきものとして覚える。"""
+        self._last_ok = {c: time.monotonic() for name in self.limits for c in self._columns(name, row)}
+
+    def restart_clock(self) -> None:
+        """読めない時間の起点を今にする (開始前の環境の記録に時間がかかっても、読めないとみなさない)。"""
+        self._last_ok = dict.fromkeys(self._last_ok, time.monotonic())
+
+    def update(self, row: dict[str, Any]) -> None:
+        """サンプルを1つ受け取る (記録スレッドから呼ぶ)。"""
+        now = time.monotonic()
+        for name, limit in self.limits.items():
+            cols = self._columns(name, row)
+            self._last_ok.update({c: now for c in cols if c in self._last_ok})
+            if not cols:
+                continue  # 読めなかった回は、上限を下回ったとはみなさない
+            col = max(cols, key=lambda c: row[c])
+            if row[col] < limit:
+                self._over_since.pop(name, None)
+                continue
+            since = self._over_since.setdefault(name, now)
+            if self.tripped is None and now - since >= self.hold:
+                self.tripped = {"sensor": col, "temp": row[col], "limit": limit, "seconds": self.hold,
+                                "time": row.get("time"), "phase": row.get("phase", ""), "sub": row.get("sub", "")}
+
+    def check(self) -> None:
+        """達していたら OverheatError、温度を読めない状態が続いていたら RecordingError にする (負荷を動かす側から呼ぶ)。
+
+        読めたかどうかは時刻で見るので、記録スレッドがセンサーの読み取りで止まったままでも気付ける。
+        """
+        if self.tripped is not None:
+            raise OverheatError(describe_temp_stop(self.tripped))
+        now = time.monotonic()
+        if lost := [c for c, t in list(self._last_ok.items()) if now - t > self.lost_after]:
+            raise RecordingError(f"見張っている温度を {self.lost_after:.0f} 秒以上読めません: {', '.join(sorted(lost))}")
+
+
+def describe_temp_stop(stop: dict[str, Any]) -> str:
+    """温度で止めた記録を1文にする。"""
+    where = f"{stop['phase']}/{stop['sub']}" if stop["sub"] else stop["phase"]
+    return f"{where} で {stop['sensor']} が {stop['temp']:g}℃ (止める温度 {stop['limit']:g}℃ 以上が {stop['seconds']:g} 秒続いた)"
+
+
 class Sampler(threading.Thread):
     """一定間隔でセンサーを読み、CSV に1行ずつ追記するスレッド。
 
     最新値は `latest` から参照でき、進捗表示に使う。記録に失敗して止まったときは、原因が `error` に入る。
     """
 
-    def __init__(self, sensors: SensorSet, csv_path: Path, interval: float) -> None:
+    def __init__(self, sensors: SensorSet, csv_path: Path, interval: float, guard: TempGuard | None = None) -> None:
         super().__init__(daemon=True)
         self.sensors = sensors
         self.csv_path = csv_path
         self.interval = interval
+        self.guard = guard  # 温度で止める設定がある場合だけ
+        if guard:
+            guard.restart_clock()
         self.phase = "init"
         self.sub = ""
         self.latest: dict[str, Any] = {}
@@ -116,6 +217,8 @@ class Sampler(threading.Thread):
                 csv.DictWriter(f, fieldnames=fields).writerow(row)
                 f.flush()
                 self.latest = row
+                if self.guard:
+                    self.guard.update(row)
                 next_t += self.interval
                 self._stop_event.wait(max(0.0, next_t - time.monotonic()))
         finally:
@@ -223,9 +326,11 @@ class PhaseRunner:
         self._procs = []
 
     def _check_recording(self) -> None:
-        """記録が止まっていたら RecordingError にする (温度を記録できないまま負荷だけを続けない)。"""
+        """記録が止まっていたら RecordingError にする (温度を記録できないまま負荷だけを続けない)。止める温度も確認する。"""
         if self.sampler.error is not None:
             raise RecordingError(f"センサーの記録が止まりました: {self.sampler.error}")
+        if self.sampler.guard:
+            self.sampler.guard.check()
 
     def run_item(self, phase: str, sub: str, duration: int, commands: list[str]) -> PhaseResult:
         """1項目を実行する。コマンドは duration 秒で自ら終わる前提で、超えたら grace 秒後に止める。"""
@@ -264,6 +369,10 @@ class PhaseRunner:
         grace = float(self.cfg.get("grace", 60))
         deadline = time.monotonic() + grace
         for i, p in enumerate(self._procs):
+            # 温度で止める設定があれば、終わるのを待つ間も見張る
+            while self.sampler.guard and p.poll() is None and time.monotonic() < deadline:
+                self._check_recording()
+                time.sleep(0.1)
             try:
                 p.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
