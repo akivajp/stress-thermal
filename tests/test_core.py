@@ -178,14 +178,16 @@ def write_config(path: Path, phases: list[dict[str, Any]], **extra: Any) -> Path
     return path
 
 
-def cli_env(tmp_path: Path) -> dict[str, str]:
-    """外部コマンド (sudo・nvidia-smi など) を何もしない偽物に差し替えた環境変数。"""
+@pytest.fixture
+def fake_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """外部コマンド (sudo・nvidia-smi など) を、何もしない偽物に差し替える。"""
     fake = tmp_path / "bin"
-    fake.mkdir(exist_ok=True)
+    fake.mkdir()
     for name in ("sudo", "nvidia-smi", "sensors", "stress-ng", "journalctl"):
         (fake / name).write_text("#!/bin/sh\nexit 0\n")
         (fake / name).chmod(0o755)
-    return {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    return fake
 
 
 def alive(pid: int) -> bool:
@@ -197,7 +199,7 @@ def alive(pid: int) -> bool:
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
-def test_load_is_stopped_when_interrupted(tmp_path: Path, sig: signal.Signals) -> None:
+def test_load_is_stopped_when_interrupted(tmp_path: Path, fake_commands: Path, sig: signal.Signals) -> None:
     """Ctrl+C・kill・端末の切断のどれでも負荷を残さず、それまでの結果を保存する。"""
     pid_file = tmp_path / "pid"
     # シェルは SIGTERM ですぐ終わるが、子は SIGTERM を無視する負荷
@@ -207,8 +209,7 @@ def test_load_is_stopped_when_interrupted(tmp_path: Path, sig: signal.Signals) -
         {"name": "load", "duration": 60, "commands": [f'{sys.executable} -c "{child}"; true']},
     ])
     out = tmp_path / "out"
-    proc = subprocess.Popen([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(out)],
-                            env=cli_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pid = 0
     try:
         deadline = time.monotonic() + 20
@@ -227,7 +228,7 @@ def test_load_is_stopped_when_interrupted(tmp_path: Path, sig: signal.Signals) -
             os.kill(pid, signal.SIGKILL)
 
 
-def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path) -> None:
+def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path, fake_commands: Path) -> None:
     """途中で突然止まっても (固まった場合の代わりに SIGKILL)、終わったフェーズの結果を集計できる。"""
     cfg = write_config(tmp_path / "c.yaml", [
         {"name": "first", "duration": 1, "commands": ["true"]},
@@ -235,7 +236,7 @@ def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path) -> None:
     ])
     out = tmp_path / "out"
     cmd = [sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg)]
-    proc = subprocess.Popen([*cmd, "--out", str(out)], env=cli_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen([*cmd, "--out", str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 20
         while "load" not in ((out / "samples.csv").read_text() if (out / "samples.csv").exists() else ""):
@@ -247,35 +248,33 @@ def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path) -> None:
     # 固まった直後のファイルの末尾には、書きかけの行や NUL が残ることがある
     with (out / "samples.csv").open("ab") as f:
         f.write(b"2026-01-01T00:00:00,9.9,load,,-\n2026-01-0\n" + b"\0" * 64)
-    assert subprocess.run([*cmd, "--summarize", str(out)], env=cli_env(tmp_path), capture_output=True).returncode == 0
+    assert subprocess.run([*cmd, "--summarize", str(out)], capture_output=True).returncode == 0
     assert json.loads((out / "summary.json").read_text())["verdict"] == {"first": "OK"}
     assert "未確認" in (out / "summary.md").read_text()
 
 
 @pytest.mark.parametrize("only", ["frist", "first,laod", ","])
-def test_only_rejects_unknown_phase(tmp_path: Path, only: str) -> None:
+def test_only_rejects_unknown_phase(tmp_path: Path, fake_commands: Path, only: str) -> None:
     """--only の打ち間違いを、成功 (終了コード 0) にしない。"""
     cfg = write_config(tmp_path / "c.yaml", [{"name": "first", "duration": 1}, {"name": "load", "duration": 1}])
-    res = subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", only],
-                         env=cli_env(tmp_path), capture_output=True, text=True, timeout=30)
+    res = subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", only], capture_output=True, text=True, timeout=30)
     assert res.returncode != 0
     assert "first, load" in res.stderr
     assert not (tmp_path / "out").exists()
 
 
-def test_only_allows_spaces_after_comma(tmp_path: Path) -> None:
+def test_only_allows_spaces_after_comma(tmp_path: Path, fake_commands: Path) -> None:
     """「a, b」のように空白を入れても両方のフェーズを動かす。"""
     cfg = write_config(tmp_path / "c.yaml", [{"name": n, "duration": 1} for n in ("a", "b", "c")])
-    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", "a, b"],
-                   env=cli_env(tmp_path), capture_output=True, timeout=30, check=True)
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", "a, b"], capture_output=True, timeout=30, check=True)
     assert [r["phase"] for r in json.loads((tmp_path / "out" / "results.json").read_text())] == ["a", "b"]
 
 
-def test_summarize_uses_config_of_the_run(tmp_path: Path) -> None:
+def test_summarize_uses_config_of_the_run(tmp_path: Path, fake_commands: Path) -> None:
     """集計のやり直しでは、計測したときの温度上限を使う。"""
     (tmp_path / "config.yaml").write_text("cpu_temp_limit: 95\n")
     (tmp_path / "samples.csv").write_text("time,elapsed_s,phase,sub,k10temp/Tctl\nt,0,load,,90\n")
-    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(tmp_path)], env=cli_env(tmp_path), capture_output=True, check=True)
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(tmp_path)], capture_output=True, check=True)
     assert json.loads((tmp_path / "summary.json").read_text())["metrics"]["load"]["上限付近の割合"] == "0%"
 
 
