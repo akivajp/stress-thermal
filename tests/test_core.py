@@ -250,3 +250,22 @@ def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path) -> None:
     assert subprocess.run([*cmd, "--summarize", str(out)], env=cli_env(tmp_path), capture_output=True).returncode == 0
     assert json.loads((out / "summary.json").read_text())["verdict"] == {"first": "OK"}
     assert "未確認" in (out / "summary.md").read_text()
+
+
+@pytest.mark.parametrize("only", ["frist", "first,laod", ","])
+def test_only_rejects_unknown_phase(tmp_path: Path, only: str) -> None:
+    """--only の打ち間違いを、成功 (終了コード 0) にしない。"""
+    cfg = write_config(tmp_path / "c.yaml", [{"name": "first", "duration": 1}, {"name": "load", "duration": 1}])
+    res = subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", only],
+                         env=cli_env(tmp_path), capture_output=True, text=True, timeout=30)
+    assert res.returncode != 0
+    assert "first, load" in res.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_only_allows_spaces_after_comma(tmp_path: Path) -> None:
+    """「a, b」のように空白を入れても両方のフェーズを動かす。"""
+    cfg = write_config(tmp_path / "c.yaml", [{"name": n, "duration": 1} for n in ("a", "b", "c")])
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", "a, b"],
+                   env=cli_env(tmp_path), capture_output=True, timeout=30, check=True)
+    assert [r["phase"] for r in json.loads((tmp_path / "out" / "results.json").read_text())] == ["a", "b"]

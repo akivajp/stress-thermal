@@ -263,7 +263,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.only:
-        names = set(args.only.split(","))
+        names = {n.strip() for n in args.only.split(",") if n.strip()}
+        known = [p["name"] for p in cfg["phases"]]
+        # 打ち間違いのまま、何も試さずに「問題なし」で終わらないようにする
+        if not names or (unknown := names - set(known)):
+            sys.exit(f"--only に無いフェーズ名です: {', '.join(sorted(unknown)) if names else '(空)'} (あるもの: {', '.join(known)})")
         cfg["phases"] = [p for p in cfg["phases"] if p["name"] in names]
     run_dir = args.out or REPO / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
