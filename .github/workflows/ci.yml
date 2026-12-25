@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 実機の負荷や計測は行わない (テストは偽のコマンドと小さな一時ファイルだけを使う)
+      - name: Install package and pytest
+        run: pip install -e . pytest
+
+      - name: Run tests
+        run: pytest
+
+      - name: Verify CLI entry point
+        run: stress-thermal --help
+
+      - name: Check shell scripts
+        run: for f in $(git ls-files '*.sh'); do bash -n "$f" || exit 1; done
