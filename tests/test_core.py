@@ -303,6 +303,64 @@ def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path, fake_com
     assert "未確認" in (out / "summary.md").read_text()
 
 
+# 途中から samples.csv への書き込みだけを /dev/full (常に「空きがありません」になる) に向けて CLI を動かす。
+# 引数: 失敗し始めるフェーズ名、結果のファイルも書けなくするか (0/1)、以降は CLI の引数
+DISK_FULL = """
+import sys
+from stress_thermal import cli, runner
+
+class Csv:
+    class DictWriter(runner.csv.DictWriter):
+        def writerow(self, row):
+            super().writerow(row)
+            if row["phase"] == sys.argv[1]:
+                with open("/dev/full", "w") as f:
+                    f.write("x")
+    DictReader = runner.csv.DictReader
+
+runner.csv = Csv
+if sys.argv[2] == "1":
+    def full(path, data):
+        with open("/dev/full", "w") as f:
+            f.write("x")
+    save = cli.save_json
+    cli.save_json = lambda path, data: (full if path.name == "extra.json" else save)(path, data)
+sys.exit(cli.main(sys.argv[3:]))
+"""
+
+
+@pytest.mark.parametrize("results_fail", ["0", "1"])
+def test_load_is_stopped_when_recording_fails(tmp_path: Path, fake_commands: Path, results_fail: str) -> None:
+    """ディスクが一杯で記録できなくなったら、負荷を止めて失敗で終わる。終わったフェーズは集計できる。"""
+    pid_file = tmp_path / "pid"
+    cfg = write_config(tmp_path / "c.yaml", [
+        {"name": "first", "duration": 1, "commands": ["true"]},
+        {"name": "load", "duration": 60, "commands": [f"echo $$ > {pid_file}; exec sleep 60"]},
+        {"name": "never", "duration": 60},
+    ])
+    out = tmp_path / "out"
+    t0 = time.monotonic()
+    res = subprocess.run([sys.executable, "-c", DISK_FULL, "load", results_fail, "--config", str(cfg), "--out", str(out)],
+                         capture_output=True, text=True, timeout=40)
+    assert res.returncode == 1 and time.monotonic() - t0 < 30
+    assert "Traceback" not in res.stderr
+    assert "No space left" in (out / "run.log").read_text()
+    assert not pid_file.exists() or not alive(int(pid_file.read_text()))
+    assert [r["phase"] for r in json.loads((out / "results.json").read_text())] == ["first"]
+    # 書きかけの extra.json を残さず、空きができた後に集計し直せる
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(out)], capture_output=True, check=True)
+    assert json.loads((out / "summary.json").read_text())["verdict"] == {"first": "OK"}
+
+
+def test_recording_failure_at_the_very_end_is_not_a_success(tmp_path: Path, fake_commands: Path) -> None:
+    """最後のフェーズの終わり際に記録が止まっても、成功 (終了コード 0) にしない。"""
+    # 1秒のフェーズでは、記録が止まったことを見る前に時間が来る
+    cfg = write_config(tmp_path / "c.yaml", [{"name": "load", "duration": 1}], interval=0.5)
+    res = subprocess.run([sys.executable, "-c", DISK_FULL, "load", "0", "--config", str(cfg), "--out", str(tmp_path / "out")],
+                         capture_output=True, text=True, timeout=40)
+    assert res.returncode == 1
+
+
 @pytest.mark.parametrize("only", ["frist", "first,laod", ","])
 def test_only_rejects_unknown_phase(tmp_path: Path, fake_commands: Path, only: str) -> None:
     """--only の打ち間違いを、成功 (終了コード 0) にしない。"""

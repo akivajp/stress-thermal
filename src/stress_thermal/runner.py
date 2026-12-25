@@ -56,10 +56,14 @@ class PhaseResult:
         return all(c.ok for c in self.commands)
 
 
+class RecordingError(RuntimeError):
+    """センサーの記録を続けられなくなった (ディスクが一杯など)。"""
+
+
 class Sampler(threading.Thread):
     """一定間隔でセンサーを読み、CSV に1行ずつ追記するスレッド。
 
-    最新値は `latest` から参照でき、進捗表示に使う。
+    最新値は `latest` から参照でき、進捗表示に使う。記録に失敗して止まったときは、原因が `error` に入る。
     """
 
     def __init__(self, sensors: SensorSet, csv_path: Path, interval: float) -> None:
@@ -70,6 +74,7 @@ class Sampler(threading.Thread):
         self.phase = "init"
         self.sub = ""
         self.latest: dict[str, Any] = {}
+        self.error: Exception | None = None
         # 名前を _stop にすると Thread の内部メソッドを上書きし、Python 3.12 以前では join() が TypeError になる
         self._stop_event = threading.Event()
         self.t0 = time.monotonic()
@@ -79,6 +84,13 @@ class Sampler(threading.Thread):
         self._stop_event.set()
 
     def run(self) -> None:
+        """記録する。続けられなくなったら原因を error に残して終わる (負荷を止めるのは PhaseRunner)。"""
+        try:
+            self._record()
+        except Exception as e:
+            self.error = e
+
+    def _record(self) -> None:
         """記録ループ。最初の1行に無かった列 (nvidia-smi の初回の時間切れなど) は、出てきた時点で足す。"""
         fields: list[str] = []
         f = self.csv_path.open("w", newline="")
@@ -210,8 +222,14 @@ class PhaseRunner:
         stop_groups(self._procs, timeout=5)
         self._procs = []
 
+    def _check_recording(self) -> None:
+        """記録が止まっていたら RecordingError にする (温度を記録できないまま負荷だけを続けない)。"""
+        if self.sampler.error is not None:
+            raise RecordingError(f"センサーの記録が止まりました: {self.sampler.error}")
+
     def run_item(self, phase: str, sub: str, duration: int, commands: list[str]) -> PhaseResult:
         """1項目を実行する。コマンドは duration 秒で自ら終わる前提で、超えたら grace 秒後に止める。"""
+        self._check_recording()
         label = f"{phase}/{sub}" if sub else phase
         self.sampler.phase, self.sampler.sub = phase, sub
         res = PhaseResult(phase=phase, sub=sub, start=time.time())
@@ -233,6 +251,7 @@ class PhaseRunner:
         t0 = time.monotonic()
         reported: set[int] = set()
         while (el := time.monotonic() - t0) < duration:
+            self._check_recording()
             if self.on_tick:
                 self.on_tick(label, el, duration)
             # 予定より早く異常終了したコマンドはすぐ知らせる

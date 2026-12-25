@@ -28,7 +28,7 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, Ti
 from rich.table import Table
 
 from .report import aggregate, cpu_temp_columns, cpu_temp_name, full_table, key_metrics, markdown_table
-from .runner import PhaseResult, PhaseRunner, Sampler
+from .runner import PhaseResult, PhaseRunner, RecordingError, Sampler
 from .sensors import SensorSet
 
 REPO = Path(__file__).resolve().parents[2]
@@ -129,17 +129,21 @@ def write_env(run_dir: Path, cfg: dict[str, Any], sensors: SensorSet) -> None:
     (run_dir / "env.md").write_text("\n".join(lines) + "\n")
 
 
-def save_results(run_dir: Path, results: list[PhaseResult]) -> None:
-    """フェーズごとの結果を results.json に書く (書きかけを残さないよう、別名に書いてから置き換える)。"""
-    tmp = run_dir / ".results.json.tmp"
+def save_json(path: Path, data: Any) -> None:
+    """JSON を書く (書きかけを残さないよう、別名に書いてから置き換える)。"""
+    tmp = path.with_name(f".{path.name}.tmp")
     with tmp.open("w") as f:
-        json.dump(
-            [{"phase": r.phase, "sub": r.sub, "start": r.start, "end": r.end, "ok": r.ok,
-              "commands": [vars(c) for c in r.commands]} for r in results],
-            f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())  # 直後に機械が固まっても残るように
-    tmp.replace(run_dir / "results.json")
+    tmp.replace(path)
+
+
+def save_results(run_dir: Path, results: list[PhaseResult]) -> None:
+    """フェーズごとの結果を results.json に書く。"""
+    save_json(run_dir / "results.json", [
+        {"phase": r.phase, "sub": r.sub, "start": r.start, "end": r.end, "ok": r.ok,
+         "commands": [vars(c) for c in r.commands]} for r in results])
 
 
 def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
@@ -339,6 +343,9 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             aborted = True
             log.warning("中断されました。負荷コマンドを停止します")
+        except (RecordingError, OSError) as e:  # OSError: フェーズごとの結果や負荷のログを書けないとき
+            aborted = True
+            log.error("記録を続けられないため、負荷コマンドを停止して終わります: %s", e)
         finally:
             # 想定外の例外でも負荷を残さない。止めている間に再度中断されても最後まで止める
             saved = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
@@ -347,6 +354,9 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(s, h)
     sampler.stop()
     sampler.join(timeout=10)
+    if sampler.error is not None and not aborted:  # 最後のフェーズの終わり際に止まった場合
+        aborted = True
+        log.error("センサーの記録が途中で止まりました: %s", sampler.error)
 
     extra.update(
         aborted=aborted,
@@ -355,11 +365,15 @@ def main(argv: list[str] | None = None) -> int:
         hw_errors=hw_errors_since(t_start),
         nvme_after=nvme_thermal_counters(),
     )
-    save_results(run_dir, runner.results)
-    (run_dir / "extra.json").write_text(json.dumps(extra, ensure_ascii=False, indent=2))
     if extra["hw_errors"]:
         log.error("カーネルログにハードウェアエラーが %d 行あります (summary.md 参照)", len(extra["hw_errors"]))
-    summarize(run_dir, cfg, extra)
+    try:
+        save_results(run_dir, runner.results)
+        save_json(run_dir / "extra.json", extra)
+        summarize(run_dir, cfg, extra)
+    except OSError as e:
+        log.error("結果を書けませんでした: %s。空きを作ってから --summarize %s で集計し直せます", e, run_dir)
+        return 1
     ok = all(r.ok for r in runner.results) and not extra["hw_errors"] and not aborted
     return 0 if ok else 1
 
