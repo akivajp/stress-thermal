@@ -70,19 +70,20 @@ class Sampler(threading.Thread):
         self.phase = "init"
         self.sub = ""
         self.latest: dict[str, Any] = {}
-        self._stop = threading.Event()
+        # 名前を _stop にすると Thread の内部メソッドを上書きし、Python 3.12 以前では join() が TypeError になる
+        self._stop_event = threading.Event()
         self.t0 = time.monotonic()
 
     def stop(self) -> None:
         """スレッドを止める (join は呼び出し側で行う)。"""
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
         """記録ループ。列は最初の1行のキーで固定する。"""
         writer: csv.DictWriter[str] | None = None
         with self.csv_path.open("w", newline="") as f:
             next_t = time.monotonic()
-            while not self._stop.is_set():
+            while not self._stop_event.is_set():
                 row: dict[str, Any] = {
                     "time": datetime.now().isoformat(timespec="seconds"),
                     "elapsed_s": round(time.monotonic() - self.t0, 1),
@@ -102,7 +103,7 @@ class Sampler(threading.Thread):
                 f.flush()
                 self.latest = row
                 next_t += self.interval
-                self._stop.wait(max(0.0, next_t - time.monotonic()))
+                self._stop_event.wait(max(0.0, next_t - time.monotonic()))
 
 
 def format_command(template: str, **kwargs: Any) -> str:

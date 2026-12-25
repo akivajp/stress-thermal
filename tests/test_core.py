@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import csv
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from stress_thermal.report import aggregate, key_metrics
-from stress_thermal.runner import FAIL_PATTERN
+from stress_thermal.runner import FAIL_PATTERN, Sampler
 from stress_thermal.sensors import RaplReader, decode_gpu_reasons, discover_hwmon, parse_nvidia_smi, physical_cores, read_hwmon
 
 
@@ -130,3 +138,32 @@ def test_unconnected_thermistor_is_dropped(tmp_path: Path) -> None:
     """未接続サーミスタの -40℃ は None にする。"""
     _make_hwmon(tmp_path, 0, "nct6686", {"temp3_input": "-40000", "temp3_label": "Thermistor 16"})
     assert read_hwmon(discover_hwmon(tmp_path))["nct6686/Thermistor 16"] is None
+
+
+class FakeSensors:
+    """決めた値を順に返すセンサー (最後の値を繰り返す)。"""
+
+    def __init__(self, *values: dict[str, float | None]) -> None:
+        self.values = list(values)
+
+    def sample(self) -> dict[str, float | None]:
+        """次の値を返す。"""
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+
+def run_sampler(path: Path, *values: dict[str, float | None]) -> list[dict[str, str]]:
+    """短い間隔で少しだけ記録し、CSV の行を返す。"""
+    s = Sampler(FakeSensors(*values), path, 0.01)  # type: ignore[arg-type]
+    s.start()
+    time.sleep(0.2)
+    s.stop()
+    s.join(timeout=5)
+    assert not s.is_alive()
+    with path.open() as f:
+        return list(csv.DictReader(f))
+
+
+def test_sampler_can_be_stopped_and_joined(tmp_path: Path) -> None:
+    """記録スレッドを止めて join できる (Python 3.12 以前で TypeError になっていた)。"""
+    rows = run_sampler(tmp_path / "s.csv", {"a": 1.0})
+    assert rows and rows[0]["a"] == "1.0"
