@@ -190,6 +190,11 @@ def fake_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return fake
 
 
+def default_sigint() -> None:
+    """テスト自体がバックグラウンドで動くと SIGINT が無視の設定になり、子にも引き継がれるので戻す。"""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def alive(pid: int) -> bool:
     """プロセスが動いているか (ゾンビは終わったとみなす)。"""
     try:
@@ -209,7 +214,8 @@ def test_load_is_stopped_when_interrupted(tmp_path: Path, fake_commands: Path, s
         {"name": "load", "duration": 60, "commands": [f'{sys.executable} -c "{child}"; true']},
     ])
     out = tmp_path / "out"
-    proc = subprocess.Popen([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(out)],
+                            preexec_fn=default_sigint, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pid = 0
     try:
         deadline = time.monotonic() + 20
@@ -314,13 +320,17 @@ def test_power_sweep_continues_when_load_is_too_short(tmp_path: Path, fake_gpu: 
 def test_power_sweep_stops_load_when_interrupted(tmp_path: Path, fake_gpu: Path, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals) -> None:
     """途中で止められたら、負荷を止めて電力上限を戻す。"""
     monkeypatch.setenv("FAKE_LOAD", "60")
-    proc = subprocess.Popen(["bash", str(SWEEP), "-o", str(tmp_path / "sweep"), "200"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(["bash", str(SWEEP), "-o", str(tmp_path / "sweep"), "200"],
+                            preexec_fn=default_sigint, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pid_file = fake_gpu / "load.pid"
     deadline = time.monotonic() + 20
     while not (pid_file.exists() and pid_file.read_text().strip()):
         assert time.monotonic() < deadline and proc.poll() is None
         time.sleep(0.05)
     proc.send_signal(sig)
-    assert proc.wait(timeout=20) != 0
+    try:
+        assert proc.wait(timeout=20) != 0
+    finally:
+        proc.terminate()
     assert not alive(int(pid_file.read_text()))
     assert (fake_gpu / "sudo.log").read_text().splitlines()[-1].endswith("-pl 300")
