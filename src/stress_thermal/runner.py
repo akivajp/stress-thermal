@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TextIO
 
 from .sensors import SensorSet, physical_cores
 
@@ -79,9 +79,10 @@ class Sampler(threading.Thread):
         self._stop_event.set()
 
     def run(self) -> None:
-        """記録ループ。列は最初の1行のキーで固定する。"""
-        writer: csv.DictWriter[str] | None = None
-        with self.csv_path.open("w", newline="") as f:
+        """記録ループ。最初の1行に無かった列 (nvidia-smi の初回の時間切れなど) は、出てきた時点で足す。"""
+        fields: list[str] = []
+        f = self.csv_path.open("w", newline="")
+        try:
             next_t = time.monotonic()
             while not self._stop_event.is_set():
                 row: dict[str, Any] = {
@@ -96,14 +97,27 @@ class Sampler(threading.Thread):
                     log.warning("センサー読み取り失敗: %s", e)
                     vals = {}
                 row.update({k: (None if v is None else round(v, 3)) for k, v in vals.items()})
-                if writer is None:
-                    writer = csv.DictWriter(f, fieldnames=list(row), extrasaction="ignore")
-                    writer.writeheader()
-                writer.writerow(row)
+                if new := [k for k in row if k not in fields]:
+                    fields += new
+                    f.close()
+                    f = self._reopen_with(fields)
+                csv.DictWriter(f, fieldnames=fields).writerow(row)
                 f.flush()
                 self.latest = row
                 next_t += self.interval
                 self._stop_event.wait(max(0.0, next_t - time.monotonic()))
+        finally:
+            f.close()
+
+    def _reopen_with(self, fields: list[str]) -> TextIO:
+        """列を fields にして CSV を書き直し (それまでの行は残す)、追記できる状態で開く。"""
+        tmp = self.csv_path.with_name(f".{self.csv_path.name}.tmp")
+        with self.csv_path.open(newline="") as src, tmp.open("w", newline="") as dst:
+            writer = csv.DictWriter(dst, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(csv.DictReader(src))
+        tmp.replace(self.csv_path)
+        return self.csv_path.open("a", newline="")
 
 
 def format_command(template: str, **kwargs: Any) -> str:

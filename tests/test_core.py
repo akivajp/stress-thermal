@@ -277,3 +277,10 @@ def test_summarize_uses_config_of_the_run(tmp_path: Path) -> None:
     (tmp_path / "samples.csv").write_text("time,elapsed_s,phase,sub,k10temp/Tctl\nt,0,load,,90\n")
     subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(tmp_path)], env=cli_env(tmp_path), capture_output=True, check=True)
     assert json.loads((tmp_path / "summary.json").read_text())["metrics"]["load"]["上限付近の割合"] == "0%"
+
+
+def test_sampler_adds_columns_that_appear_later(tmp_path: Path) -> None:
+    """最初の読み取りで取れなかったセンサーも、取れるようになった時点から記録する。"""
+    rows = run_sampler(tmp_path / "s.csv", {"a": 1.0}, {"a": 2.0, "gpu0/temp": 50.0}, {"a": 3.0})
+    assert [r["a"] for r in rows[:3]] == ["1.0", "2.0", "3.0"]
+    assert [r["gpu0/temp"] for r in rows[:3]] == ["", "50.0", ""]
