@@ -269,3 +269,11 @@ def test_only_allows_spaces_after_comma(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(tmp_path / "out"), "--only", "a, b"],
                    env=cli_env(tmp_path), capture_output=True, timeout=30, check=True)
     assert [r["phase"] for r in json.loads((tmp_path / "out" / "results.json").read_text())] == ["a", "b"]
+
+
+def test_summarize_uses_config_of_the_run(tmp_path: Path) -> None:
+    """集計のやり直しでは、計測したときの温度上限を使う。"""
+    (tmp_path / "config.yaml").write_text("cpu_temp_limit: 95\n")
+    (tmp_path / "samples.csv").write_text("time,elapsed_s,phase,sub,k10temp/Tctl\nt,0,load,,90\n")
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(tmp_path)], env=cli_env(tmp_path), capture_output=True, check=True)
+    assert json.loads((tmp_path / "summary.json").read_text())["metrics"]["load"]["上限付近の割合"] == "0%"

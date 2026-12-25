@@ -44,7 +44,7 @@ HW_ERROR_IGNORE = r"MCE decoding enabled|EDAC MC: Ver:|EDAC .*: (Ver|Giving out 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """コマンドライン引数を解釈する。"""
     p = argparse.ArgumentParser(prog="stress-thermal", description="ストレステストを流しながら温度・電力を記録する")
-    p.add_argument("--config", type=Path, default=REPO / "configs" / "default.yaml", help="フェーズ定義の YAML")
+    p.add_argument("--config", type=Path, help="フェーズ定義の YAML (既定: configs/default.yaml。--summarize では計測時に保存した config.yaml)")
     p.add_argument("--out", type=Path, help="出力ディレクトリ (既定: runs/<日時>)")
     p.add_argument("--only", help="実行するフェーズ名をカンマ区切りで指定 (既定: 全部)")
     p.add_argument("--scale", type=float, default=1.0, help="全フェーズの時間に掛ける倍率 (動作確認用に 0.02 など)")
@@ -252,7 +252,10 @@ def _interrupt(signum: int, frame: Any) -> None:
 def main(argv: list[str] | None = None) -> int:
     """エントリポイント。"""
     args = parse_args(argv)
-    cfg: dict[str, Any] = yaml.safe_load(args.config.read_text())
+    config = args.config or REPO / "configs" / "default.yaml"
+    if args.summarize and not args.config and (args.summarize / "config.yaml").exists():
+        config = args.summarize / "config.yaml"  # 温度上限などを計測時と揃える
+    cfg: dict[str, Any] = yaml.safe_load(config.read_text())
     if args.interval is not None:
         cfg["interval"] = args.interval
 
