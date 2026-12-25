@@ -38,6 +38,9 @@ uv run stress-thermal --summarize runs/<日時>     # 集計のやり直し
 
 どれか1つでもあれば NG (終了コード 1)。
 
+`cpu_temp_limit` は集計用の値で、温度が超えても負荷は止めない (温度の保護は BIOS とハードウェアに任せる)。
+途中で止めた場合 (Ctrl+C・`kill`・端末の切断) は負荷を止め、終わったフェーズまでを集計する (終了コード 1)。機械が固まった場合も、終わったフェーズの結果は `--summarize` で集計できる。
+
 ## GPU の電力上限ごとの性能 (`scripts/gpu_power_sweep.sh`)
 
 ```sh
