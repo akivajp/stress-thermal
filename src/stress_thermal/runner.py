@@ -128,6 +128,32 @@ def _kill_group(proc: subprocess.Popen[bytes], sig: int) -> None:
         pass
 
 
+def _group_alive(proc: subprocess.Popen[bytes]) -> bool:
+    """プロセスグループに1つでも残っているか (シェルが先に終わり、子だけが残ることもある)。"""
+    if proc.poll() is None:
+        return True
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def stop_groups(procs: list[subprocess.Popen[bytes]], timeout: float = 10.0) -> None:
+    """プロセスグループごと SIGTERM で止め、timeout 秒で終わらないグループは SIGKILL で止める。"""
+    for p in procs:
+        _kill_group(p, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    while (alive := [p for p in procs if _group_alive(p)]) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    for p in alive:
+        _kill_group(p, signal.SIGKILL)
+    for p in procs:
+        p.wait()
+
+
 class PhaseRunner:
     """設定に従ってフェーズを順に実行する。"""
 
@@ -166,13 +192,9 @@ class PhaseRunner:
         return items
 
     def abort(self) -> None:
-        """実行中の負荷コマンドをすべて止める (Ctrl+C 時)。"""
-        for p in self._procs:
-            _kill_group(p, signal.SIGTERM)
-        time.sleep(2)
-        for p in self._procs:
-            if p.poll() is None:
-                _kill_group(p, signal.SIGKILL)
+        """実行中の負荷コマンドをすべて止める (中断・例外のとき)。"""
+        stop_groups(self._procs, timeout=5)
+        self._procs = []
 
     def run_item(self, phase: str, sub: str, duration: int, commands: list[str]) -> PhaseResult:
         """1項目を実行する。コマンドは duration 秒で自ら終わる前提で、超えたら grace 秒後に止める。"""
@@ -214,13 +236,9 @@ class PhaseRunner:
             except subprocess.TimeoutExpired:
                 log.warning("  時間内に終わらないため停止: %s", commands[i])
                 res.commands[i].killed = True
-                _kill_group(p, signal.SIGTERM)
-                try:
-                    p.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    _kill_group(p, signal.SIGKILL)
-                    p.wait()
+                stop_groups([p])
             res.commands[i].returncode = p.returncode
+        self._procs = []
         for fh in handles:
             fh.close()
         for c in res.commands:

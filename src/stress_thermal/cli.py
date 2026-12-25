@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -226,6 +227,11 @@ def status_line(row: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
+def _interrupt(signum: int, frame: Any) -> None:
+    """SIGTERM / SIGHUP を Ctrl+C と同じ扱いにする。"""
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
     """エントリポイント。"""
     args = parse_args(argv)
@@ -293,6 +299,11 @@ def main(argv: list[str] | None = None) -> int:
                 logging.getLogger("stress_thermal.status").info("%s: %s", label, st)
 
         runner.on_tick = on_tick
+        # 負荷コマンドは別セッションで動くので、kill や端末の切断でこちらだけが終わると負荷が残ってしまう。
+        # nohup などで無視する設定になっているシグナルはそのままにする
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) == signal.SIG_DFL:
+                signal.signal(sig, _interrupt)
         try:
             for name, sub, dur, cmds in plan:
                 runner.run_item(name, sub, dur, cmds)
@@ -300,7 +311,12 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             aborted = True
             log.warning("中断されました。負荷コマンドを停止します")
+        finally:
+            # 想定外の例外でも負荷を残さない。止めている間に再度中断されても最後まで止める
+            saved = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
             runner.abort()
+            for s, h in saved.items():
+                signal.signal(s, h)
     sampler.stop()
     sampler.join(timeout=10)
 

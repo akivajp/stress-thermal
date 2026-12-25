@@ -167,3 +167,61 @@ def test_sampler_can_be_stopped_and_joined(tmp_path: Path) -> None:
     """記録スレッドを止めて join できる (Python 3.12 以前で TypeError になっていた)。"""
     rows = run_sampler(tmp_path / "s.csv", {"a": 1.0})
     assert rows and rows[0]["a"] == "1.0"
+
+
+# ---- CLI を偽のコマンドで動かすテスト ----
+
+
+def write_config(path: Path, phases: list[dict[str, Any]], **extra: Any) -> Path:
+    """テスト用の設定ファイル (JSON は YAML としても読める)。"""
+    path.write_text(json.dumps({"interval": 0.1, "grace": 1, "scratch_dir": str(path.parent / "scratch"), "phases": phases, **extra}))
+    return path
+
+
+def cli_env(tmp_path: Path) -> dict[str, str]:
+    """外部コマンド (sudo・nvidia-smi など) を何もしない偽物に差し替えた環境変数。"""
+    fake = tmp_path / "bin"
+    fake.mkdir(exist_ok=True)
+    for name in ("sudo", "nvidia-smi", "sensors", "stress-ng", "journalctl"):
+        (fake / name).write_text("#!/bin/sh\nexit 0\n")
+        (fake / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+
+
+def alive(pid: int) -> bool:
+    """プロセスが動いているか (ゾンビは終わったとみなす)。"""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_load_is_stopped_when_interrupted(tmp_path: Path, sig: signal.Signals) -> None:
+    """Ctrl+C・kill・端末の切断のどれでも負荷を残さず、それまでの結果を保存する。"""
+    pid_file = tmp_path / "pid"
+    # シェルは SIGTERM ですぐ終わるが、子は SIGTERM を無視する負荷
+    child = f"import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    cfg = write_config(tmp_path / "c.yaml", [
+        {"name": "first", "duration": 1, "commands": ["true"]},
+        {"name": "load", "duration": 60, "commands": [f'{sys.executable} -c "{child}"; true']},
+    ])
+    out = tmp_path / "out"
+    proc = subprocess.Popen([sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg), "--out", str(out)],
+                            env=cli_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid = 0
+    try:
+        deadline = time.monotonic() + 20
+        while not (pid_file.exists() and pid_file.read_text()):
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        proc.send_signal(sig)
+        assert proc.wait(timeout=20) == 1
+        assert not alive(pid)
+        assert [r["phase"] for r in json.loads((out / "results.json").read_text())] == ["first"]
+        assert json.loads((out / "extra.json").read_text())["aborted"] is True
+    finally:
+        proc.kill()
+        if pid and alive(pid):
+            os.kill(pid, signal.SIGKILL)
