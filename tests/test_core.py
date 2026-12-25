@@ -283,3 +283,44 @@ def test_sampler_adds_columns_that_appear_later(tmp_path: Path) -> None:
     rows = run_sampler(tmp_path / "s.csv", {"a": 1.0}, {"a": 2.0, "gpu0/temp": 50.0}, {"a": 3.0})
     assert [r["a"] for r in rows[:3]] == ["1.0", "2.0", "3.0"]
     assert [r["gpu0/temp"] for r in rows[:3]] == ["", "50.0", ""]
+
+
+# ---- scripts/gpu_power_sweep.sh ----
+
+SWEEP = Path(__file__).resolve().parents[1] / "scripts" / "gpu_power_sweep.sh"
+
+
+@pytest.fixture
+def fake_gpu(fake_commands: Path) -> Path:
+    """電力上限 300W の GPU に見える nvidia-smi と、uv の代わりの負荷。"""
+    (fake_commands / "nvidia-smi").write_text(
+        '#!/bin/bash\ncase "$*" in\n  *"-l 1"*) exec sleep 60 ;;\n  *power.limit*) echo 300.00 ;;\n  *) echo "Fake GPU, 1" ;;\nesac\n')
+    (fake_commands / "sudo").write_text(f'#!/bin/sh\necho "$*" >> {fake_commands}/sudo.log\n')
+    (fake_commands / "uv").write_text(f'#!/bin/sh\necho $$ > {fake_commands}/load.pid\nexec sleep "${{FAKE_LOAD:-0}}"\n')
+    (fake_commands / "uv").chmod(0o755)
+    return fake_commands
+
+
+def test_power_sweep_continues_when_load_is_too_short(tmp_path: Path, fake_gpu: Path) -> None:
+    """性能の行 (30秒ごと) が1つも出ない短い負荷でも、途中で黙って終わらず全段を試す。"""
+    out = tmp_path / "sweep"
+    subprocess.run(["bash", str(SWEEP), "-t", "1", "-o", str(out), "300", "200"], capture_output=True, check=True, timeout=30)
+    rows = (out / "summary.md").read_text().splitlines()[2:]
+    assert [r.split(" | ")[:2] for r in rows] == [["| 300W", "-"], ["| 200W", "-"]]
+    assert (fake_gpu / "sudo.log").read_text().splitlines()[-1].endswith("-pl 300")  # 元の上限に戻す
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_power_sweep_stops_load_when_interrupted(tmp_path: Path, fake_gpu: Path, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals) -> None:
+    """途中で止められたら、負荷を止めて電力上限を戻す。"""
+    monkeypatch.setenv("FAKE_LOAD", "60")
+    proc = subprocess.Popen(["bash", str(SWEEP), "-o", str(tmp_path / "sweep"), "200"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid_file = fake_gpu / "load.pid"
+    deadline = time.monotonic() + 20
+    while not (pid_file.exists() and pid_file.read_text().strip()):
+        assert time.monotonic() < deadline and proc.poll() is None
+        time.sleep(0.05)
+    proc.send_signal(sig)
+    assert proc.wait(timeout=20) != 0
+    assert not alive(int(pid_file.read_text()))
+    assert (fake_gpu / "sudo.log").read_text().splitlines()[-1].endswith("-pl 300")

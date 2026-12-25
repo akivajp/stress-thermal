@@ -35,8 +35,10 @@ log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
 # 元の電力上限を覚えておき、終了時に戻す
 ORIG=$(nvidia-smi -i "$DEV" --query-gpu=power.limit --format=csv,noheader,nounits | awk '{printf "%d", $1}')
-SAMPLER=""
+SAMPLER=""; LOAD=""
 cleanup() {
+  # 負荷を止めてから電力上限を戻す (このスクリプトだけが止められたときも、負荷を残さない)
+  if [[ -n "$LOAD" ]]; then kill "$LOAD" 2>/dev/null || true; wait "$LOAD" 2>/dev/null || true; fi
   [[ -n "$SAMPLER" ]] && kill "$SAMPLER" 2>/dev/null || true
   sudo -n nvidia-smi -i "$DEV" -pl "$ORIG" >/dev/null && log "電力上限を ${ORIG}W に戻しました"
 }
@@ -55,10 +57,13 @@ for W in "${WATTS[@]}"; do
   sudo -n nvidia-smi -i "$DEV" -pl "$W" >/dev/null
   log "開始: ${W}W"
   t0=$(date +%s)
-  uv run --extra gpu python scripts/gpu_load.py --device "$DEV" --duration "$SECS" > "$OUT/load-$W.log" 2>&1
+  uv run --extra gpu python scripts/gpu_load.py --device "$DEV" --duration "$SECS" > "$OUT/load-$W.log" 2>&1 &
+  LOAD=$!
+  wait "$LOAD" || { log "負荷が失敗しました (${W}W): $OUT/load-$W.log を参照"; exit 1; }
+  LOAD=""
   t1=$(date +%s)
-  # 性能は gpu_load.py が30秒ごとに出す TFLOPS の後半 (最初の1回を除く) の平均
-  tf=$(grep -oE '[0-9.]+ TFLOPS' "$OUT/load-$W.log" | awk 'NR>1{s+=$1;n++} END{if(n) printf "%.1f", s/n; else print "-"}')
+  # 性能は gpu_load.py が30秒ごとに出す TFLOPS の後半 (最初の1回を除く) の平均。負荷が短くて行が無ければ "-"
+  tf=$({ grep -oE '[0-9.]+ TFLOPS' "$OUT/load-$W.log" || true; } | awk 'NR>1{s+=$1;n++} END{if(n) printf "%.1f", s/n; else print "-"}')
   # 同じ時間帯の nvidia-smi の記録を集計 (負荷の後半)
   stats=$(awk -F', ' -v a="$(( (t0 + t1) / 2 ))" -v b="$t1" 'NR>1 {
       cmd="date -d \"" $1 "\" +%s"; cmd | getline ts; close(cmd);
