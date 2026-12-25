@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import shutil
 import signal
@@ -27,7 +28,7 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, Ti
 from rich.table import Table
 
 from .report import aggregate, full_table, key_metrics, markdown_table
-from .runner import PhaseRunner, Sampler
+from .runner import PhaseResult, PhaseRunner, Sampler
 from .sensors import SensorSet
 
 REPO = Path(__file__).resolve().parents[2]
@@ -128,6 +129,19 @@ def write_env(run_dir: Path, cfg: dict[str, Any], sensors: SensorSet) -> None:
     (run_dir / "env.md").write_text("\n".join(lines) + "\n")
 
 
+def save_results(run_dir: Path, results: list[PhaseResult]) -> None:
+    """フェーズごとの結果を results.json に書く (書きかけを残さないよう、別名に書いてから置き換える)。"""
+    tmp = run_dir / ".results.json.tmp"
+    with tmp.open("w") as f:
+        json.dump(
+            [{"phase": r.phase, "sub": r.sub, "start": r.start, "end": r.end, "ok": r.ok,
+              "commands": [vars(c) for c in r.commands]} for r in results],
+            f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())  # 直後に機械が固まっても残るように
+    tmp.replace(run_dir / "results.json")
+
+
 def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
     """samples.csv を集計し、rich の表を表示して summary.md / summary.json に書く。"""
     limit = float(cfg.get("cpu_temp_limit", 85))
@@ -182,7 +196,10 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
     if core_rows:
         md += ["## コアごとの単スレッド負荷", "", markdown_table(["コア", "結果", "クロック最高", "Tctl 最高", "CPU 電力最大"], core_rows), ""]
     md += ["## ハードウェアエラー (カーネルログ)", ""]
-    md += [f"- `{ln}`" for ln in extra.get("hw_errors", [])] or ["- なし"]
+    if "hw_errors" in extra:
+        md += [f"- `{ln}`" for ln in extra["hw_errors"]] or ["- なし"]
+    else:  # 計測の途中で機械が固まった場合など
+        md.append("- 未確認 (計測が最後まで終わっていない)")
     md += ["", "## NVMe のサーマルスロットリング回数 (開始→終了)", ""]
     before, after = extra.get("nvme_before", {}), extra.get("nvme_after", {})
     # 変化した項目だけ出す (全部 0 のままなら「変化なし」)
@@ -307,6 +324,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             for name, sub, dur, cmds in plan:
                 runner.run_item(name, sub, dur, cmds)
+                # 途中で機械が固まっても、そこまでの結果を --summarize で集計できるように毎回書く
+                save_results(run_dir, runner.results)
                 done += dur
         except KeyboardInterrupt:
             aborted = True
@@ -327,10 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         hw_errors=hw_errors_since(t_start),
         nvme_after=nvme_thermal_counters(),
     )
-    (run_dir / "results.json").write_text(json.dumps(
-        [{"phase": r.phase, "sub": r.sub, "start": r.start, "end": r.end, "ok": r.ok,
-          "commands": [vars(c) for c in r.commands]} for r in runner.results],
-        ensure_ascii=False, indent=2))
+    save_results(run_dir, runner.results)
     (run_dir / "extra.json").write_text(json.dumps(extra, ensure_ascii=False, indent=2))
     if extra["hw_errors"]:
         log.error("カーネルログにハードウェアエラーが %d 行あります (summary.md 参照)", len(extra["hw_errors"]))

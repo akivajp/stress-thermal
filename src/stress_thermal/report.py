@@ -46,15 +46,20 @@ class GroupStats:
 def aggregate(csv_path: Path, by_sub: bool = False, cpu_temp_col: str = "k10temp/Tctl", cpu_temp_limit: float = 85.0) -> dict[str, GroupStats]:
     """CSV をフェーズ (by_sub=True なら phase/sub) ごとに集計する。"""
     groups: dict[str, GroupStats] = defaultdict(GroupStats)
-    with csv_path.open() as f:
+    with csv_path.open(errors="replace") as f:
         for row in csv.DictReader(f):
+            if row.get("phase") is None or row["sub"] is None:
+                continue  # 機械が固まったときなどの、書きかけの行
             key = f"{row['phase']}/{row['sub']}" if by_sub and row["sub"] else row["phase"]
             g = groups[key]
             g.n_rows += 1
             for col, raw in row.items():
                 if col in META_COLUMNS or raw in ("", None):
                     continue
-                v = float(raw)
+                try:
+                    v = float(raw)
+                except ValueError:
+                    continue
                 g.columns[col].add(v)
                 if col.endswith("/clk_reasons"):
                     g.columns[col].mask_or |= int(v)

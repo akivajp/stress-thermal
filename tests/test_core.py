@@ -225,3 +225,28 @@ def test_load_is_stopped_when_interrupted(tmp_path: Path, sig: signal.Signals) -
         proc.kill()
         if pid and alive(pid):
             os.kill(pid, signal.SIGKILL)
+
+
+def test_results_survive_a_freeze_and_can_be_summarized(tmp_path: Path) -> None:
+    """途中で突然止まっても (固まった場合の代わりに SIGKILL)、終わったフェーズの結果を集計できる。"""
+    cfg = write_config(tmp_path / "c.yaml", [
+        {"name": "first", "duration": 1, "commands": ["true"]},
+        {"name": "load", "duration": 60},
+    ])
+    out = tmp_path / "out"
+    cmd = [sys.executable, "-m", "stress_thermal.cli", "--config", str(cfg)]
+    proc = subprocess.Popen([*cmd, "--out", str(out)], env=cli_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 20
+        while "load" not in ((out / "samples.csv").read_text() if (out / "samples.csv").exists() else ""):
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(0.05)
+    finally:
+        proc.kill()
+        proc.wait()
+    # 固まった直後のファイルの末尾には、書きかけの行や NUL が残ることがある
+    with (out / "samples.csv").open("ab") as f:
+        f.write(b"2026-01-01T00:00:00,9.9,load,,-\n2026-01-0\n" + b"\0" * 64)
+    assert subprocess.run([*cmd, "--summarize", str(out)], env=cli_env(tmp_path), capture_output=True).returncode == 0
+    assert json.loads((out / "summary.json").read_text())["verdict"] == {"first": "OK"}
+    assert "未確認" in (out / "summary.md").read_text()
