@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from stress_thermal.cli import status_line
 from stress_thermal.report import aggregate, key_metrics
 from stress_thermal.runner import FAIL_PATTERN, Sampler
 from stress_thermal.sensors import RaplReader, decode_gpu_reasons, discover_hwmon, parse_nvidia_smi, physical_cores, read_hwmon
@@ -138,6 +139,49 @@ def test_unconnected_thermistor_is_dropped(tmp_path: Path) -> None:
     """未接続サーミスタの -40℃ は None にする。"""
     _make_hwmon(tmp_path, 0, "nct6686", {"temp3_input": "-40000", "temp3_label": "Thermistor 16"})
     assert read_hwmon(discover_hwmon(tmp_path))["nct6686/Thermistor 16"] is None
+
+
+def _coretemp(root: Path, package: bool = True) -> dict[str, float | None]:
+    """2ソケットの Intel の hwmon を模したファイルを作り、読んだ値を返す。"""
+    for i, (pkg, core) in enumerate([("70000", "68000"), ("84000", "83000")]):
+        files = {"temp2_input": core, "temp2_label": f"Core {i * 8}"}
+        if package:
+            files |= {"temp1_input": pkg, "temp1_label": f"Package id {i}"}
+        _make_hwmon(root, i, "coretemp", files)
+    return read_hwmon(discover_hwmon(root))
+
+
+@pytest.mark.parametrize(("package", "expected"), [(True, "84℃"), (False, "83℃")])
+def test_intel_coretemp_is_summarized(tmp_path: Path, package: bool, expected: str) -> None:
+    """Intel (coretemp) でも CPU の温度と上限付近の割合が出る。Package の無い CPU ではコアの温度を使う。"""
+    vals = _coretemp(tmp_path / "hwmon", package)
+    csv_path = tmp_path / "samples.csv"
+    with csv_path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["time", "elapsed_s", "phase", "sub", *vals])
+        w.writerow(["t", 0, "load", "", *vals.values()])
+        w.writerow(["t", 1, "load", "", *[40.0] * len(vals)])
+    m = key_metrics(aggregate(csv_path, cpu_temp_limit=84)["load"])
+    assert (m["CPU 温度 最高"], m["コア 最高"], m["上限付近の割合"]) == (expected, "83℃", "50%")
+    assert "Tctl 最高" not in m
+    assert status_line(vals).startswith(f"CPU 温度 {expected}")
+
+
+def test_intel_summary_and_core_table(tmp_path: Path, fake_commands: Path) -> None:
+    """集計のやり直しで、表の見出しとコアごとの表も Intel に合わせる。"""
+    (tmp_path / "config.yaml").write_text("cpu_temp_limit: 100\n")
+    (tmp_path / "samples.csv").write_text("time,elapsed_s,phase,sub,coretemp/Package id 0,coretemp/Core 0\nt,0,core,cpu0,77,75\n")
+    subprocess.run([sys.executable, "-m", "stress_thermal.cli", "--summarize", str(tmp_path)], capture_output=True, check=True)
+    md = (tmp_path / "summary.md").read_text()
+    assert "| CPU 温度 最高 | 77℃ |" in md
+    assert "| コア | 結果 | クロック最高 | CPU 温度 最高 | CPU 電力最大 |" in md and "| cpu0 | - | - | 77℃ | - |" in md
+    assert "Tctl" not in md
+
+
+def test_status_line_for_amd() -> None:
+    """AMD の進捗表示は Tctl のまま。"""
+    assert status_line({"k10temp/Tctl": 62.1, "coretemp/x": 1}).startswith("Tctl 62℃ | CPU - -")
+    assert status_line({}).startswith("Tctl - | ")
 
 
 class FakeSensors:

@@ -5,7 +5,7 @@
 
 interval: 1.0                       # センサーのサンプリング間隔 [秒]
 grace: 60                           # コマンドが duration を超えて動いているときの猶予 [秒]
-cpu_temp_limit: 85                  # BIOS で設定した CPU の温度上限 (Tctl) [℃]。上限付近にいた割合の集計に使う
+cpu_temp_limit: 85                  # BIOS で設定した CPU の温度上限 (AMD は Tctl、Intel は Package) [℃]。上限付近にいた割合の集計に使う
 scratch_dir: ~/.cache/stress-thermal  # SSD 負荷用のファイル置き場 (初回に 32GiB 書き込む)
 
 notes: |

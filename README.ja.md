@@ -31,6 +31,9 @@ uv run stress-thermal --summarize runs/<日時>     # 集計のやり直し
 - **マザーボードのファン・電圧・温度**: `sudo modprobe nct6775`。常時ロードするなら `/etc/modules-load.d/` に書く。
 - **NVMe のサーマルスロットリング回数**: `sudo -n nvme smart-log` が使える場合だけ記録する。
 
+CPU の温度は root 権限なしで読める。AMD では k10temp の Tctl、Intel では coretemp の Package (無い CPU ではコアごとの温度の最高) を集計に使う。
+Intel の対応は実機ではなく、coretemp を模したファイルで動作を確認した。
+
 ## 判定
 
 - 負荷コマンドの終了コードと出力の失敗行 (stress-ng の `--verify` による計算結果の検証、GPU の行列積の照合)
@@ -38,7 +41,7 @@ uv run stress-thermal --summarize runs/<日時>     # 集計のやり直し
 
 どれか1つでもあれば NG (終了コード 1)。
 
-`cpu_temp_limit` は集計用の値で、温度が超えても負荷は止めない (温度の保護は BIOS とハードウェアに任せる)。
+`cpu_temp_limit` は集計用の値で (既定の 85℃ は作者の BIOS の設定。使う CPU の上限に合わせる)、温度が超えても負荷は止めない (温度の保護は BIOS とハードウェアに任せる)。
 途中で止めた場合 (Ctrl+C・`kill`・端末の切断) は負荷を止め、終わったフェーズまでを集計する (終了コード 1)。機械が固まった場合も、終わったフェーズの結果は `--summarize` で集計できる。
 
 ## GPU の電力上限ごとの性能 (`scripts/gpu_power_sweep.sh`)

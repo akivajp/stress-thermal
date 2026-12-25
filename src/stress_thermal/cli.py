@@ -27,7 +27,7 @@ from rich.logging import RichHandler
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
-from .report import aggregate, full_table, key_metrics, markdown_table
+from .report import aggregate, cpu_temp_columns, cpu_temp_name, full_table, key_metrics, markdown_table
 from .runner import PhaseResult, PhaseRunner, Sampler
 from .sensors import SensorSet
 
@@ -158,7 +158,8 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
     metrics = {name: key_metrics(g) for name, g in groups.items()}
     cols = list(dict.fromkeys(k for m in metrics.values() for k in m))
     names = list(metrics)
-    table = Table(title=f"フェーズ別の最高値 (上限付近 = Tctl ≥ {limit - 1:.0f}℃ だった時間の割合)")
+    temp = cpu_temp_name({c for g in groups.values() for c in g.columns})  # AMD なら Tctl
+    table = Table(title=f"フェーズ別の最高値 (上限付近 = {temp} ≥ {limit - 1:.0f}℃ だった時間の割合)")
     table.add_column("指標")
     for n in names:
         table.add_column(n, justify="right")
@@ -177,11 +178,11 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
     if per_core:
         ok_by_sub = {f"{r['phase']}/{r['sub']}": ("OK" if r["ok"] else "NG") for r in results if r["sub"]}
         ct = Table(title="コアごとの単スレッド負荷")
-        for h in ("コア", "結果", "クロック最高", "Tctl 最高", "CPU 電力最大"):
+        for h in ("コア", "結果", "クロック最高", f"{temp} 最高", "CPU 電力最大"):
             ct.add_column(h, justify="right")
         for k, g in per_core.items():
             m = key_metrics(g)
-            row = [k.split("/")[-1], ok_by_sub.get(k, "-"), m["CPU クロック最高"], m["Tctl 最高"], m["CPU 電力 最大/平均"].split("/")[0]]
+            row = [k.split("/")[-1], ok_by_sub.get(k, "-"), m["CPU クロック最高"], m.get(f"{temp} 最高", "-"), m["CPU 電力 最大/平均"].split("/")[0]]
             ct.add_row(*row)
             core_rows.append(row)
         console.print(ct)
@@ -194,7 +195,7 @@ def summarize(run_dir: Path, cfg: dict[str, Any], extra: dict[str, Any] | None =
         "",
     ]
     if core_rows:
-        md += ["## コアごとの単スレッド負荷", "", markdown_table(["コア", "結果", "クロック最高", "Tctl 最高", "CPU 電力最大"], core_rows), ""]
+        md += ["## コアごとの単スレッド負荷", "", markdown_table(["コア", "結果", "クロック最高", f"{temp} 最高", "CPU 電力最大"], core_rows), ""]
     md += ["## ハードウェアエラー (カーネルログ)", ""]
     if "hw_errors" in extra:
         md += [f"- `{ln}`" for ln in extra["hw_errors"]] or ["- なし"]
@@ -230,10 +231,11 @@ def status_line(row: dict[str, Any]) -> str:
     def g(k: str, unit: str) -> str:
         v = row.get(k)
         return "-" if v is None else f"{float(v):.0f}{unit}"
+    temps = [float(row[k]) for k in cpu_temp_columns(row) if row[k] is not None]
     gpus = sorted({k.split("/")[0] for k in row if re.match(r"gpu\d+/temp$", k)})
     nvme = [float(v) for k, v in row.items() if re.match(r"nvme:.*/Composite$", k) and v is not None]
     parts = [
-        f"Tctl {g('k10temp/Tctl', '℃')}",
+        f"{cpu_temp_name(row)} " + (f"{max(temps):.0f}℃" if temps else "-"),
         f"CPU {g('rapl/package-0_w', 'W')} {g('cpu/freq_max_mhz', 'MHz')}",
         *[f"{x.upper()} {g(x + '/temp', '℃')} {g(x + '/power_w', 'W')}" for x in gpus],
         f"NVMe {max(nvme):.0f}℃" if nvme else "NVMe -",

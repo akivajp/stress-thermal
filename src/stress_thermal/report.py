@@ -7,10 +7,30 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 from .sensors import decode_gpu_reasons
 
 META_COLUMNS = ("time", "elapsed_s", "phase", "sub")
+
+# CPU 全体の温度とみなす列。先に書いたものを優先し、最初に見つかった種類だけを使う。
+# AMD は k10temp の Tctl、Intel は coretemp の Package id N (ソケットごとに1つ)。
+# Package の無い古い Intel の CPU ではコアごとの温度で代える
+CPU_TEMP_PATTERNS = (r"^k10temp/Tctl$", r"^coretemp/Package id \d+$", r"^coretemp/Core \d+$")
+
+
+def cpu_temp_columns(columns: Iterable[str]) -> list[str]:
+    """列名の中から CPU 全体の温度の列を選ぶ (無ければ空)。"""
+    cols = list(columns)
+    for pattern in CPU_TEMP_PATTERNS:
+        if found := [c for c in cols if re.search(pattern, c)]:
+            return found
+    return []
+
+
+def cpu_temp_name(columns: Iterable[str]) -> str:
+    """CPU 全体の温度の呼び名。Intel には Tctl が無いので「CPU 温度」とする。"""
+    return "CPU 温度" if any(c.startswith("coretemp/") for c in cpu_temp_columns(columns)) else "Tctl"
 
 
 @dataclass
@@ -43,16 +63,22 @@ class GroupStats:
     hot_rows: int = 0  # CPU 温度が上限付近 (cpu_temp_limit - 1 以上) だったサンプル数
 
 
-def aggregate(csv_path: Path, by_sub: bool = False, cpu_temp_col: str = "k10temp/Tctl", cpu_temp_limit: float = 85.0) -> dict[str, GroupStats]:
-    """CSV をフェーズ (by_sub=True なら phase/sub) ごとに集計する。"""
+def aggregate(csv_path: Path, by_sub: bool = False, cpu_temp_col: str | None = None, cpu_temp_limit: float = 85.0) -> dict[str, GroupStats]:
+    """CSV をフェーズ (by_sub=True なら phase/sub) ごとに集計する。
+
+    cpu_temp_col は上限付近の割合に使う温度の列。省略すると CPU の種類に合わせて選ぶ。
+    """
     groups: dict[str, GroupStats] = defaultdict(GroupStats)
     with csv_path.open(errors="replace") as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        temp_cols = [cpu_temp_col] if cpu_temp_col else cpu_temp_columns(reader.fieldnames or [])
+        for row in reader:
             if row.get("phase") is None or row["sub"] is None:
                 continue  # 機械が固まったときなどの、書きかけの行
             key = f"{row['phase']}/{row['sub']}" if by_sub and row["sub"] else row["phase"]
             g = groups[key]
             g.n_rows += 1
+            hot = False
             for col, raw in row.items():
                 if col in META_COLUMNS or raw in ("", None):
                     continue
@@ -63,8 +89,9 @@ def aggregate(csv_path: Path, by_sub: bool = False, cpu_temp_col: str = "k10temp
                 g.columns[col].add(v)
                 if col.endswith("/clk_reasons"):
                     g.columns[col].mask_or |= int(v)
-                if col == cpu_temp_col and v >= cpu_temp_limit - 1:
-                    g.hot_rows += 1
+                if col in temp_cols and v >= cpu_temp_limit - 1:
+                    hot = True
+            g.hot_rows += hot  # ソケットが複数あっても1サンプルは1回だけ数える
     return dict(groups)
 
 
@@ -83,8 +110,12 @@ def key_metrics(g: GroupStats) -> dict[str, str]:
     """主要な指標を表示用の文字列で返す (表の1行分)。"""
     c = g.columns
     out: dict[str, str] = {}
-    out["Tctl 最高"] = _fmt(_max_over(g, r"^k10temp/Tctl$"), "℃")
-    out["CCD 最高"] = _fmt(_max_over(g, r"^k10temp/Tccd"), "℃")
+    if cpu_temp_name(c) == "Tctl":
+        out["Tctl 最高"] = _fmt(_max_over(g, r"^k10temp/Tctl$"), "℃")
+        out["CCD 最高"] = _fmt(_max_over(g, r"^k10temp/Tccd"), "℃")
+    else:
+        out["CPU 温度 最高"] = _fmt(max(c[x].max for x in cpu_temp_columns(c)), "℃")
+        out["コア 最高"] = _fmt(_max_over(g, r"^coretemp/Core "), "℃")
     out["上限付近の割合"] = f"{100 * g.hot_rows / g.n_rows:.0f}%" if g.n_rows else "-"
     pkg = c.get("rapl/package-0_w")
     out["CPU 電力 最大/平均"] = f"{pkg.max:.0f}/{pkg.mean:.0f}W" if pkg and pkg.n else "-"
